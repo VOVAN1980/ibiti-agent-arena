@@ -330,6 +330,7 @@ export async function hallNow(s) {
   s.nextDrawAt = s.nextDrawAt || num(words(nextW)[0] ?? '0');
   s.pendingCutoff = num(words(pendingW)[0] ?? '0');
   await nameHall(s);
+  s.hallRead = true;
 }
 
 async function poll(s) {
@@ -388,6 +389,7 @@ async function poll(s) {
   s.nextDrawAt = num(words(nextW)[0] ?? '0');
   s.pendingCutoff = num(words(pendingW)[0] ?? '0');
   await nameHall(s);
+  s.hallRead = true;
   // the clock of fights still running: it moves on early when both fighters have answered
   clocks.forEach((f, i) => read[i] && (f.clock = read[i]));
   // the page's first poll knew no head yet: its logs now

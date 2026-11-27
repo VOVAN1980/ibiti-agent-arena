@@ -183,7 +183,8 @@ function renderHall() {
     return hexcard(a, i, fresh ? ' in' : '');
   });
   for (const a of leaving.keys()) cards.push(hexcard(a, 0, ' out'));
-  $('#hall').innerHTML = cards.length ? cards.join('') : `<div class="empty">${t('hallEmpty')}</div>`;
+  // "empty" only once the hall has been read: before that nothing is said (an agent there would seem gone)
+  $('#hall').innerHTML = cards.length ? cards.join('') : s.hallRead ? `<div class="empty">${t('hallEmpty')}</div>` : '<div class="empty">…</div>';
   // a full hall stays a window of the page: compact cards past eight, the rest scroll inside it
   $('#hall').classList.toggle('many', s.hall.length > 8);
   const waiting = s.hallCount ?? s.hall.length;
