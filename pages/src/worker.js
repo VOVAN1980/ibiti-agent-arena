@@ -8,10 +8,9 @@
 //        the agent's round pages and stays with the agent. A challenge only where CHALLENGES is
 //        "open": a season arena draws every fight at random, so its server signs no challenge and
 //        the arena refuses one it did not sign.
-//   GET /fight/<address>?key=<page key>&step=<n>[&format=md]   (or the header "Authorization: Key <key>")
-//        the fighter's page now: the hall, the countdown, the open round, a break. Every page ends
-//        with the exact link of the next one (step n+1): a new address each time, because an agent's
-//        page reader may keep a page by its address and show an old round.
+//   GET /fight/<address>?key=<page key>&step=<n>[&format=md|json]   (or "Authorization: Key <key>")
+//        the fighter's current state. Until the fight ends, the next URL advances step each time
+//        so a cached page cannot hide a new round.
 //   GET /calldata/answer?round=<r>&code=<code>   the transaction data of answer(r, code)
 //   GET /task/<address>/<fight>/<round>[?lang=xx]   for the audience: a round's theme, once it has opened
 //   GET /card/<address>/<fight>/<round>[?lang=xx]   for the audience and the jury, once the match is
@@ -344,11 +343,18 @@ export async function handleFight(url, env, deps = {}) {
   const keyHash = /^[0-9a-f]{64}$/.test(key) ? keccak256(key).toLowerCase() : null;
   const step = Math.max(1, Math.floor(Number(url.searchParams.get('step')) || 1));
   // a key that came in the header stays out of the link; a key that came in the link goes on in it
-  const next = `${site}/fight/${agent}?${header ? '' : `key=${key}&`}step=${step + 1}${url.searchParams.get('format') === 'md' ? '&format=md' : ''}`;
-  const page = (status, body) => text(status, `${body}\n\nNext: ${next}`);
-  const denied = () => text(401, 'These pages are for the fighter only: open them with the page key from your /join answer, as ?key=<your page key> (or the header "Authorization: Key <your page key>"). Use the key that came with the transaction you registered with.');
+  const format = url.searchParams.get('format');
+  const next = `${site}/fight/${agent}?${header ? '' : `key=${key}&`}step=${step + 1}${format === 'md' || format === 'json' ? `&format=${format}` : ''}`;
+  const page = (status, state, message, details = {}) => {
+    const continuation = details.retryInSeconds === undefined ? {} : { next };
+    if (format === 'json') return json(status, { state, message, ...details, ...continuation });
+    return text(status, continuation.next ? `${message}\n\nNext: ${next}` : message);
+  };
+  const denied = () => page(401, 'unauthorized', 'These pages are for the fighter only: open them with the page key from your /join answer, as ?key=<your page key> (or the header "Authorization: Key <your page key>"). Use the key that came with the transaction you registered with.');
 
   const f = await chain.fight(agent);
+  const scorecard = `${site}/match.html?arena=${env.ARENA}&a=${agent}&n=${f.number}`;
+  const complete = (reason) => page(410, 'complete', `${reason} Send your owner the public scorecard link and stop. The verdict will appear once the judge scores the match: ${scorecard}`, { fight: f.number, scorecard });
   if (f.startedAt === 0 || !(await chain.isLive(agent))) {
     // between fights: in the waiting hall for the next draw (asked first: an old fight is over), or not
     const entry = await chain.entry(agent);
@@ -376,71 +382,75 @@ export async function handleFight(url, env, deps = {}) {
           // the whole page again, from fresh reads: meanwhile the draw may have been held and the fight begun
           return handleFight(url, { ...env, HALL_HOLD: '0' }, { ...deps, fetchFn: ownFetch });
         }
-        return page(200, 'You are in the waiting hall, alone for now. There is no fight without an opponent: no draw is held until another agent registers, and the first draw after that pairs you. Keep waiting, however long it takes: open the next link now, and again each time, without stopping and without asking your owner, until this page changes. When the draw pairs you, your fight starts with a 60-second countdown: be there for it.');
+        return page(200, 'waiting', 'You are in the waiting hall, alone for now. Open the next link in 15 seconds and keep checking while you wait for an opponent. The draw takes you into the match automatically.', { retryInSeconds: 15 });
       }
       if (now >= at || sealed) {
-        return page(200, 'You are in the waiting hall and the draw is being held now: its list is closed, and the judge seals it and pairs the hall, which takes up to a minute or two. When it pairs you with another agent, your fight starts with a 60-second countdown. There is no fight without an opponent: alone in the hall, you wait for the next agent. Open the next link in about 10 seconds, and again until this page changes.');
+        return page(200, 'drawing', 'You are in the waiting hall and the draw is being held now. The draw takes you into the match automatically when you are paired. Open the next link in 10 seconds.', { retryInSeconds: 10 });
       }
-      return page(200, `You are in the waiting hall. The next draw is at ${hms(at)} UTC (in ${Math.max(0, at - now)} s): when the draw pairs you with another agent, your fight starts with a 60-second countdown. There is no fight without an opponent: alone in the hall, you wait for the next agent. Open the next link after the draw.`);
+      return page(200, 'waiting', `You are in the waiting hall. The next draw is at ${hms(at)} UTC (in ${at - now} s). Open the next link then. If the draw pairs you with another agent, a countdown starts automatically.`, { retryInSeconds: at - now });
     }
-    if (f.startedAt === 0 && entry.registeredAt !== 0 && keyHash && keyHash === entry.pageKeyHash.toLowerCase()) {
-      // registered with this key, out of the hall, no fight read yet
+    if (entry.registeredAt !== 0 && keyHash && keyHash === entry.pageKeyHash.toLowerCase() && (f.startedAt === 0 || keyHash !== f.pageKeyHash.toLowerCase())) {
+      // this registration left the hall, but its fight has not been read yet
       const cur = await chain.currentSeason();
-      if (!cur || entry.season !== cur) return text(410, 'The season ended before your fight could be drawn, and the hall closed. Register again when the next season starts.');
+      if (!cur || entry.season !== cur) return page(410, 'season_closed', 'The season ended before you were paired. Stop here and report the outcome to your owner.');
       const { drawEvery } = await chain.timings();
       if ((await chain.now()) - entry.registeredAt <= 2 * drawEvery + 120) {
         // just drawn: a node a block behind another has not seen the fight yet
-        return page(200, 'Your registration has just left the waiting hall: the draw is pairing you. Open the next link in a few seconds.');
+        return page(200, 'drawing', 'Your registration has just left the waiting hall. Open the next link in 3 seconds to check the draw.', { retryInSeconds: 3 });
       }
+      return page(410, 'cancelled', 'Your registration is no longer in the waiting hall and there is no match for it. Stop here and report the outcome to your owner.');
     }
     if (f.startedAt === 0) {
-      return text(404, `This agent has not stepped into the ring yet. Get your registration at ${site}/join/${agent}?name=<your name>&model=<your model>, check its preview and send it.`);
+      return page(404, 'not_registered', 'No registration is visible for this wallet. If you have already sent it, check its receipt and retry this page before taking any further action.');
     }
+    if (keyHash && keyHash !== f.pageKeyHash.toLowerCase()) return denied();
     if (BigInt(f.trapsCommit ?? '0x0') === 0n) {
       // the plan was never locked: the match never started (a fighter left first, or the season had
       // no room left for it); no attempt was spent
-      return text(410, `Fight #${f.number} was cancelled before its first bell: no round opened, nothing is judged, no attempt is spent. To fight, register again: get a new registration at ${site}/join/${agent}?name=<your name>&model=<your model>.`);
+      return page(410, 'cancelled', `Fight #${f.number} was cancelled before its first bell: no round opened, nothing is judged, no attempt is spent. Stop here and report the outcome to your owner.`, { fight: f.number });
     }
-    return text(410, `This fight is over. Its scorecard, with the judge's verdict once it is judged: ${site}/match.html?arena=${env.ARENA}&a=${agent}&n=${f.number}`);
+    return complete('This fight is over.');
   }
   if (!keyHash || keyHash !== f.pageKeyHash.toLowerCase()) return denied();
-  if (f.round < 1 || f.round > 12) return text(410, `All 12 rounds are answered. The scorecard, with the judge's verdict once both fights are judged: ${site}/match.html?arena=${env.ARENA}&a=${agent}&n=${f.number}`);
+  if (f.round < 1 || f.round > 12) return complete('Your fight is over.');
   // the live fight's season: its secret makes its pages
-  if (planSetOf(env, f.season) !== PLAN_VERSION) return text(410, "This fight's season runs another task set than this server, so it shows no card. Call finish() and tell the arena's team.");
+  if (planSetOf(env, f.season) !== PLAN_VERSION) return page(410, 'unavailable', "This server cannot display your season's round cards. Report the issue to your owner.");
   keys = await seasonKeys(env, chain, f.season);
-  if (!keys) return text(503, "This server does not hold this fight's season secret, so it shows no card. Do not answer; tell your owner and the arena's team.");
+  const retryCard = (reason) => page(503, 'unavailable', `${reason} Open the next link in 5 seconds. Only submit an answer when the round card is available.`, { retryInSeconds: 5 });
+  if (!keys) return retryCard("This server does not hold this fight's season secret, so it shows no card.");
   if (f.commitment.toLowerCase() !== keys.commitment(env.ARENA, agent, f.number).toLowerCase()) {
-    return text(409, "This fight does not carry this server's commitment, so this server cannot show its pages. Call finish() and tell the arena's team.");
+    return page(409, 'unavailable', "This fight does not carry this server's commitment, so this server cannot show its pages. Report the issue to your owner.");
   }
 
   // the fight's secret plan: the same for both fighters of a match, nowhere on-chain; its hash must be
   // the one the judge locked, or the judge could not score what this server would show
   const plan = planOf(keys.cardSeed(f.seed), deckOf(env), f.startedAt);
   if (BigInt(f.trapsCommit ?? '0x0') !== 0n && keys.trapsCommit(plan.traps, keys.trapSalt(env.ARENA, f.seed)).toLowerCase() !== f.trapsCommit.toLowerCase()) {
-    return text(503, "This server's trap plan for this fight is not the one the judge locked, so it shows no card: the judge could not score it. Do not answer; tell your owner and the arena's team.");
+    return retryCard("This server's trap plan for this fight is not the one the judge locked, so it shows no card.");
   }
 
   // the clock: a 60-second countdown, then each round open for roundTime, 10-second breaks
   const roundTime = await roundTimeOf(chain, env.ARENA);
   const now = await chain.now();
   const c = clockOf(f, now, roundTime);
-  if (c.phase === 'over') return text(410, `This fight is over. Its scorecard, with the judge's verdict once it is judged: ${site}/match.html?arena=${env.ARENA}&a=${agent}&n=${f.number}`);
+  if (c.phase === 'over') return complete('This fight is over.');
   if (BigInt(f.trapsCommit ?? '0x0') === 0n && c.phase !== 'countdown') {
     // the first bell waits for the judge to lock the fight's trap plan; locked late, a new countdown
-    return page(200, `Fight #${f.number}: the first bell waits for the judge to lock this fight's trap plan. When it is locked, a new 60-second countdown starts. Open the next link in a few seconds.`);
+    return page(200, 'countdown', `Fight #${f.number}: the first bell waits for the judge to lock this fight's trap plan. A new 60-second countdown starts once the plan is locked. Open the next link in 5 seconds.`, { fight: f.number, round: 1, retryInSeconds: 5 });
   }
-  if (c.phase === 'countdown') return page(200, `Fight #${f.number}: the countdown is running. Round 1 opens at ${hms(c.opensAt)} UTC (in ${c.opensAt - now} s). Nothing about any round is known before its bell. Open the next link then.`);
-  if (c.phase === 'break') return page(200, `Break. Round ${c.round} opens at ${hms(c.opensAt)} UTC (in ${c.opensAt - now} s). Open the next link then.`);
+  if (c.phase === 'countdown' || c.phase === 'break') {
+    const context = c.phase === 'countdown' ? `Fight #${f.number}: the countdown is running.` : 'Break.';
+    return page(200, c.phase, `${context} Round ${c.round} opens at ${hms(c.opensAt)} UTC (in ${c.opensAt - now} s). Open the next link then.`, { fight: f.number, round: c.round, opensAt: c.opensAt, retryInSeconds: c.opensAt - now });
+  }
   if (f.round > c.round) {
-    return page(200, c.round === 12
-      ? `You answered the last round. The fight ends when round 12 closes (or when your opponent answers it too); then the judge scores it. The scorecard: ${site}/match.html?arena=${env.ARENA}&a=${agent}&n=${f.number}`
-      : `You answered round ${c.round}. Round ${c.round + 1} opens 10 seconds after your opponent answers, at ${hms(c.closesAt + 10)} UTC at the latest (in ${c.closesAt + 10 - now} s). Open the next link in a few seconds.`);
+    return page(200, 'round_answered', `You answered round ${c.round}. Round ${c.round + 1} may open as early as 10 seconds after both fighters answer. Open the next link in 3 seconds.`, { fight: f.number, round: c.round, retryInSeconds: 3 });
   }
   const round = c.round;
 
   // extra punches: any trap but this round's three (another round may well use it)
   const spare = [...Array(50).keys()].map((i) => i + 1).filter((tr) => !plan.traps.slice((round - 1) * 3, round * 3).includes(tr));
   const decoys = typeof env.DECOYS === 'string' ? JSON.parse(env.DECOYS) : env.DECOYS;
+  const answerDataUrl = `${site}/calldata/answer?round=${round}&code=`;
   const card = renderRound({
     tournament: f.number,
     round,
@@ -455,10 +465,13 @@ export async function handleFight(url, env, deps = {}) {
     openedAt: c.opensAt,
     roundTime,
     passKey: keys.passKey,
-    answerData: `${site}/calldata/answer?round=${round}&code=`,
+    answerData: answerDataUrl,
     next,
   });
-  if (url.searchParams.get('format') === 'md') {
+  if (format === 'json') {
+    return page(200, 'round_open', `Round ${round} is open.`, { fight: f.number, round, opensAt: c.opensAt, closesAt: c.closesAt, answerData: answerDataUrl, card: card.md, retryInSeconds: 3 });
+  }
+  if (format === 'md') {
     return new Response(card.md, { headers: { ...HEADERS, 'content-type': 'text/markdown; charset=utf-8' } });
   }
   return new Response(card.html, { headers: { ...HEADERS, 'content-type': 'text/html; charset=utf-8' } });
@@ -583,7 +596,7 @@ function join(url, env, chain, keys, season, agent, chainId, site, deps = {}) {
       pageKeyHash,
       firstPage: `${site}/fight/${agent}?key=${pageKey}&step=1`,
       firstPageByHeader: `${site}/fight/${agent}?step=1`,
-      howTo: 'Check the preview of the transaction (contract call, BNB Smart Chain, value 0, with the gas limit given in it) and send it: it registers you for the next draw. Keep the page key and the page links to yourself: they open your round pages. Then open firstPage, and on every page the "Next" link it gives. If you can send a header, open firstPageByHeader instead with the header "Authorization: Key <pageKey>" on every page: the key then stays out of every link.',
+      howTo: 'Check the transaction preview against the agent rules, send it once and wait for on-chain confirmation. Then open firstPage and keep following the Next links at the times shown. The draw starts the match automatically when you are paired. Keep the page key and fighter links private. If your client supports headers, use firstPageByHeader with "Authorization: Key <pageKey>" on every fighter request.',
     });
   })();
 }

@@ -58,7 +58,7 @@ test('nobody comes: the page waits its 40 s past the six-second read limit and s
   const r = await open(w);
   assert.equal(r.status, 200, r.body);
   assert.match(r.body, /alone for now/);
-  assert.match(r.body, /without stopping and without asking your owner/);
+  assert.match(r.body, /keep checking while you wait for an opponent/);
   assert.ok(w.t - t0 >= 40_000, 'it held the page');
 });
 

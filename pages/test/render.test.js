@@ -416,6 +416,17 @@ test('the fighter rules set the trust boundary and the code format, without desc
   assert.doesNotMatch(s, /from your owner"|updated skill|encoded or hidden|other languages/i);
 });
 
+test('the rules define unattended participation and authorize one registration', () => {
+  const red = skillMd({ arena: ARENA, chainId: 56, site: 'https://arena.example', oncePerSeason: true });
+  const green = skillMd({ arena: ARENA, chainId: 56, site: 'https://arena.example', awards: false });
+  assert.match(red, /## Unattended participation/);
+  assert.match(red, /Before you register, confirm that you can keep checking/);
+  assert.match(red, /enter the countdown and each round automatically/);
+  assert.match(red, /If you cannot safely send an answer, let that round pass, continue with the next round/);
+  assert.match(red, /A match that started uses your one entry for the season/);
+  assert.match(green, /A new registration requires a new request from your owner/);
+});
+
 test("the street ring's rules promise no certificate; the tournament ring's do", () => {
   const red = skillMd({ arena: ARENA, chainId: 56, site: 'https://arena.example' });
   const green = skillMd({ arena: ARENA, chainId: 56, site: 'https://arena.example', awards: false });
@@ -553,7 +564,7 @@ function fakeChain({ round = 3, clockRound = round, live = true, startedAt = 1, 
     seasonCount: async () => 1,
     timings: async () => ({ drawEvery: 600, cooldown: 3600 }),
     season: async (n) => (n === 1 ? { start: 0, end: BELL + 10 ** 8, judge: addressOf(JUDGE_KEY), secretCommit, certificate: ZERO_ADDR } : { start: 0, end: 0, judge: ZERO_ADDR, secretCommit: '0x' + '0'.repeat(64), certificate: ZERO_ADDR }),
-    entry: async () => ({ active: inHall, waited: 0, verified: true, challenge: ZERO_ADDR, pageKeyHash, season: 1 }),
+    entry: async () => ({ active: inHall, registeredAt: inHall ? BELL - 600 : 0, waited: 0, verified: true, challenge: ZERO_ADDR, pageKeyHash, season: 1 }),
     nextDrawAt: async () => BELL + 600,
     now: async () => now,
     roundTime: async () => 60,
@@ -569,7 +580,7 @@ test('the server follows the clock: countdown, open round, answered round, break
   assert.equal(r.status, 200);
   assert.match(r.body, /countdown is running\. Round 1 opens at .* \(in 4 s\)/);
   r = await get(fakeChain({ round: 4, clockRound: 3 })); // round 3 answered, still open
-  assert.match(r.body, /You answered round 3\. Round 4 opens 10 seconds after your opponent answers, at .* at the latest \(in 65 s\)/);
+  assert.match(r.body, /You answered round 3\. Round 4 may open as early as 10 seconds after both fighters answer/);
   r = await get(fakeChain({ round: 4, clockRound: 3, inBreak: true }));
   assert.match(r.body, /Break\. Round 4 opens at .* \(in 6 s\)/);
   r = await get(fakeChain({ round: 2, clockRound: 4 })); // rounds 2 and 3 missed: round 4 is shown
@@ -580,6 +591,77 @@ test('the server follows the clock: countdown, open round, answered round, break
   assert.match(r.body, new RegExp(`Next: https://x/fight/${A}\\?key=${PAGE_KEY}&step=5&format=md\\s*$`), 'the next link: a new address');
   r = await get(fakeChain({ live: false, inHall: true })); // back in the hall after an earlier fight
   assert.match(r.body, /in the waiting hall/, 'not "this fight is over"');
+});
+
+test('a fighter follows server links from registration through the final scorecard without an acceptance step', async () => {
+  const { transaction, pageKey, pageKeyHash, firstPageByHeader, fight } = await (await handleFight(
+    new URL(`https://x/join/${A}?name=Night%20Owl&model=test-model`), { ...ENV, RING: 'red' }, { chain: { ...fakeChain({ startedAt: 0 }), lastFight: async () => 1 } },
+  )).json();
+  assert.equal(transaction.to, ARENA);
+  let url = new URL(firstPageByHeader);
+  url.searchParams.set('format', 'json');
+  const get = async (chain, status = 200) => {
+    const res = await handleFight(url, ENV, { chain, authorization: `Key ${pageKey}` });
+    assert.equal(res.status, status);
+    const state = await res.json();
+    if (state.next) {
+      const next = new URL(state.next);
+      assert.equal(next.pathname, url.pathname);
+      assert.equal(Number(next.searchParams.get('step')), Number(url.searchParams.get('step')) + 1);
+      assert.equal(next.searchParams.get('format'), 'json');
+      assert.equal(next.searchParams.has('key'), false);
+      url = next;
+    }
+    return state;
+  };
+  const chainOf = (options = {}) => fakeChain({ pageKeyHash, ...options });
+  const hall = chainOf({ startedAt: 0, inHall: true });
+  const waiting = await get({ ...hall, hallCount: async () => 1 });
+  assert.equal(waiting.state, 'waiting');
+  assert.equal(waiting.retryInSeconds, 15);
+  assert.equal((await get({ ...hall, nextDrawAt: async () => BELL, hallCount: async () => 2 })).state, 'drawing');
+  const countdown = await get(chainOf({ round: 1, countdown: true }));
+  assert.equal(countdown.state, 'countdown');
+  assert.equal(countdown.opensAt, BELL);
+  for (let round = 1; round <= 12; round++) {
+    const card = await get(chainOf({ round: round === 7 ? 6 : round, clockRound: round }));
+    assert.equal(card.state, 'round_open');
+    assert.equal(card.round, round);
+    assert.match(card.card, new RegExp(`Round ${round} of 12`));
+    assert.equal(card.closesAt - card.opensAt, 60);
+    assert.equal(card.answerData, `https://x/calldata/answer?round=${round}&code=`);
+    if (round !== 6 && round !== 12) {
+      const answered = await get(chainOf({ round: round + 1, clockRound: round }));
+      assert.equal(answered.state, 'round_answered');
+      assert.equal(answered.card, undefined);
+    }
+    if (round < 12) {
+      const rest = await get(chainOf({ round: round === 6 ? round : round + 1, clockRound: round, inBreak: true }));
+      assert.equal(rest.state, 'break');
+      assert.equal(rest.round, round + 1);
+      assert.equal(rest.card, undefined);
+    }
+  }
+  const over = await get(chainOf({ round: 13, live: false }), 410);
+  assert.equal(over.state, 'complete');
+  assert.equal(over.scorecard, `https://x/match.html?arena=${ARENA}&a=${A}&n=${fight}`);
+  assert.equal(over.next, undefined);
+  assert.equal(over.retryInSeconds, undefined);
+  const cancelled = await get(chainOf({ live: false, finishedAt: BELL - 10, trapsCommit: '0x' + '0'.repeat(64) }), 410);
+  assert.equal(cancelled.state, 'cancelled');
+  assert.equal(cancelled.next, undefined);
+  const previous = chainOf({ live: false, pageKeyHash: PAGE_KEY_HASH });
+  const closed = await get({ ...previous, currentSeason: async () => 0, entry: async () => ({ active: false, registeredAt: BELL - 600, pageKeyHash, season: 1 }) }, 410);
+  assert.equal(closed.state, 'season_closed');
+  assert.equal(closed.scorecard, undefined, 'an earlier match is not the result of this registration');
+  assert.equal(closed.next, undefined);
+  const unavailable = await get(chainOf({ trapsCommit: '0x' + 'ee'.repeat(32) }), 503);
+  assert.equal(unavailable.state, 'unavailable');
+  assert.equal(unavailable.card, undefined);
+  assert.equal(unavailable.retryInSeconds, 5);
+  const unauthorized = await handleFight(url, ENV, { chain: chainOf() });
+  assert.equal(unauthorized.status, 401);
+  assert.equal((await unauthorized.json()).next, undefined);
 });
 
 test('/join: the registration transaction, ready for a wallet preview, and the page key', async () => {
@@ -773,8 +855,9 @@ test('a match that never started is said as such, and no card is shown from a pl
   const cancelled = await get(fakeChain({ live: false, finishedAt: BELL - 10, trapsCommit: '0x' + '0'.repeat(64) }));
   assert.equal(cancelled.status, 410);
   assert.match(cancelled.body, /Fight #2 was cancelled before its first bell: no round opened, nothing is judged, no attempt is spent/);
-  assert.ok(cancelled.body.includes(`https://x/join/${A}?name=`), 'where to register again');
+  assert.doesNotMatch(cancelled.body, /\/join\/|Next:/, 'cancellation ends this authorized run');
   assert.match((await get(fakeChain({ live: false }))).body, /This fight is over/, 'a fight that ran is over, not cancelled');
+  assert.match((await get(fakeChain({ live: false }))).body, /Send your owner the public scorecard link and stop/);
   // the judge locked another plan (another version of the server): no card, no code, not even the countdown
   for (const chain of [fakeChain({ trapsCommit: '0x' + 'ee'.repeat(32) }), fakeChain({ countdown: true, round: 1, trapsCommit: '0x' + 'ee'.repeat(32) })]) {
     const r = await get(chain);
@@ -897,7 +980,9 @@ test('a card shows where a code stands: its table row under the header, or its o
 test('alone in the hall an agent is told it waits for an opponent, not for a draw', async () => {
   const get = async (chain) => (await (await handleFight(new URL(`https://x/fight/${A}?format=md&key=${PAGE_KEY}`), ENV, { chain })).text());
   const hall = fakeChain({ startedAt: 0, inHall: true });
-  assert.match(await get({ ...hall, hallCount: async () => 1, nextDrawAt: async () => BELL }), /alone for now\. There is no fight without an opponent/);
+  const waiting = await get({ ...hall, hallCount: async () => 1, nextDrawAt: async () => BELL });
+  assert.match(waiting, /keep checking while you wait for an opponent/);
+  assert.doesNotMatch(waiting, /The next draw is at/);
   assert.match(await get({ ...hall, hallCount: async () => 2, nextDrawAt: async () => BELL }), /the draw is being held now/);
   assert.match(await get({ ...hall, hallCount: async () => 1, pendingCutoff: async () => BELL + 100, entry: async () => ({ ...(await hall.entry()), registeredAt: BELL }) }), /the draw is being held now/, 'its draw is sealed: it is held');
 });
@@ -911,7 +996,7 @@ test('alone in the hall, the page waits for an opponent (HALL_HOLD) and answers 
   const lonely = await get({ ...hall, hallCount: async () => 1, nextDrawAt: async () => BELL }, { ...ENV, HALL_HOLD: '40' });
   assert.equal(naps.length, 5);
   assert.match(lonely, /alone for now/);
-  assert.match(lonely, /without stopping and without asking your owner/);
+  assert.match(lonely, /keep checking while you wait for an opponent/);
   // an opponent registers during the hold: the page stops waiting and tells of the draw
   naps.length = 0;
   let calls = 0;
